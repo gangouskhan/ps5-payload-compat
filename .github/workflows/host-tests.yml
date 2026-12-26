@@ -1,0 +1,26 @@
+name: Host tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        flags:
+          - '-O2 -g'
+          - '-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install host build dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev python3
+      - name: Build and test
+        run: make test HOST_FLAGS='${{ matrix.flags }}'
