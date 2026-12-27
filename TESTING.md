@@ -1,4 +1,38 @@
-# Validation of 0.1.0
+# Validation of 0.2.0
+
+Validated on 2026-12-27.
+
+- Host build and PS5 ELF build pass with `-Wall -Wextra -Werror`.
+- All 34 integration tests pass normally and with AddressSanitizer and
+  UndefinedBehaviorSanitizer, including the optional private real-fixture test.
+  A public checkout skips that one test because full third-party payloads are
+  not distributed.
+- Host matrix covers 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42:
+  automatic selection from simulated firmware input, exact output bytes,
+  target-specific output names, 11 changed bytes, unchanged original, repeated
+  conversion identity, output rescan, native SDK recognition, replacement with
+  permission preservation, and restoration from a different firmware.
+- Wrong-firmware copies cannot be installed through the replacement API and
+  are flagged for review by the scanner. Backup identities include firmware.
+- No target, 13.60, unknown 14.41/14.99 and 15.00 refuse conversion. A browser
+  request cannot override the console-derived target. Changing a record's
+  target without changing its identity is rejected.
+- Real v0.1.0 record layout is exercised for listing, downloading, replacing and
+  restoring, without migrating or rewriting the stored record.
+- Reusing a same-version server works; a different running version produces a
+  restart instruction instead of presenting the old interface as the new one.
+- Local browser testing under a simulated 14.20 console verified the automatic
+  target badge, eligible scan, copy creation, replacement, restoration and
+  correct button states. No browser console errors were captured.
+- The PS5 ELF uses the same SDK commit and static libcrypto as v0.1.0. Firmware
+  simulation arguments are not compiled into the PS5 payload.
+
+**v0.2.0 has not yet been tested on a live console.** The seven-version matrix
+is a host test of generated files and file operations. Prior console validation
+is limited to 14.42 with v0.1.0, detailed below; it does not establish hardware
+validation of the other six targets or every converted application's features.
+
+## Prior validation of 0.1.0
 
 Validated on 2026-12-26.
 

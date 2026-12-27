@@ -830,6 +830,6 @@ static const Ref rule_1_refs[] = {
 };
 static const Rule rules[] = {
 {"SDK legacy 13.60 profile",3645,rule_0_before,rule_0_after,rule_0_refs,116,6},
-{"SDK dfcd88c with native 14.42 support",2944,rule_1_before,rule_1_after,rule_1_refs,39,0},
+{"SDK dfcd88c with native supported 14.xx profiles",2944,rule_1_before,rule_1_after,rule_1_refs,39,0},
 };
 #define RULE_COUNT (sizeof(rules)/sizeof(rules[0]))

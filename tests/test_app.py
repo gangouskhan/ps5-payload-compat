@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -19,6 +20,9 @@ import urllib.request
 ROOT=Path(__file__).resolve().parent.parent
 BIN=Path(os.environ.get('COMPAT_BIN',ROOT/'build/payload-compat-host')).resolve()
 RULES=json.loads((ROOT/'generated/rules.json').read_text())
+FIRMWARES=['14.00','14.10','14.20','14.22','14.23','14.40','14.42']
+
+def firmware_code(name):return int(name.replace('.',''),16)<<16
 
 
 def fixture(rule=0,patched=False,executable=True):
@@ -41,7 +45,7 @@ class Integration(unittest.TestCase):
         cls.logs=(cls.root/'server.log').open('w+')
         with socket.socket() as s:s.bind(('127.0.0.1',0));cls.port=s.getsockname()[1]
         cls.base=f'http://127.0.0.1:{cls.port}'
-        cls.proc=subprocess.Popen([str(BIN),'--serve','--data-root',str(cls.storage),'--browse-root',str(cls.root),'--port',str(cls.port)],stdout=cls.logs,stderr=cls.logs)
+        cls.proc=subprocess.Popen([str(BIN),'--test-firmware','14.42','--serve','--data-root',str(cls.storage),'--browse-root',str(cls.root),'--port',str(cls.port)],stdout=cls.logs,stderr=cls.logs)
         for _ in range(100):
             try:
                 with urllib.request.urlopen(cls.base,timeout=.3) as r:html=r.read().decode()
@@ -224,7 +228,7 @@ class Integration(unittest.TestCase):
             self.assertIn(result['status'],['invalid','unsupported','convertible','review'])
 
     def test_24_real_independent_fixtures(self):
-        workspace=ROOT.parent
+        workspace=Path(os.environ.get('COMPAT_FIXTURE_ROOT',ROOT.parent))
         cases=[('garlic-savemgr','garlic-savemgr-1.15-beta1-ha-userfix1.elf','eba2990a99ae3f6f456afd2263b78badf3510ae79c3dad85aa2ac4f2cddadf6a'),('torbox','torbox-ps5.elf','5aeb3910495dc187cf6087f2009f9e851c4237aaa9fd6e619d176843a8ce64b0')]
         found=0
         for slot,name,wanted in cases:
@@ -235,7 +239,7 @@ class Integration(unittest.TestCase):
         if not found:self.skipTest('Private independently linked payload fixtures are not bundled')
 
     def test_25_relaunch_reuses_server(self):
-        r=subprocess.run([str(BIN),'--data-root',str(self.storage),'--browse-root',str(self.root),'--port',str(self.port)],capture_output=True,text=True,timeout=8)
+        r=subprocess.run([str(BIN),'--test-firmware','14.42','--data-root',str(self.storage),'--browse-root',str(self.root),'--port',str(self.port)],capture_output=True,text=True,timeout=8)
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertIn('existing',r.stdout)
         self.assertEqual(self.api('/api/status')['app'],'payload-compat')
@@ -252,6 +256,140 @@ class Integration(unittest.TestCase):
         backup=Path(job['backup']);inside_job=self.convert(backup)
         code,_,_=self.request('/api/replace',{'id':inside_job['id']});self.assertEqual(code,409)
         self.assertEqual(backup.read_bytes(),p.read_bytes())
+
+
+    def cli(self,fw,*args,ok=True):
+        cmd=[str(BIN),'--data-root',str(self.storage),'--browse-root',str(self.root)]
+        if fw is not None:cmd+=['--test-firmware',fw]
+        r=subprocess.run(cmd+list(map(str,args)),capture_output=True,text=True,timeout=8)
+        self.assertNotIn('runtime error:',r.stderr)
+        self.assertNotIn('Sanitizer',r.stderr)
+        if not ok:
+            self.assertNotEqual(r.returncode,0,r.stdout)
+            return r.stderr
+        self.assertEqual(r.returncode,0,r.stderr)
+        return json.loads(r.stdout)
+
+    def test_28_automatic_status_and_no_web_override(self):
+        status=self.api('/api/status')
+        self.assertEqual(status['version'],'0.2.0')
+        self.assertEqual(status['target'],'14.42')
+        self.assertEqual(status['target_mode'],'automatic')
+        self.assertEqual(status['supported_firmwares'],FIRMWARES)
+        p=self.make('ignore-target-override.elf');s=self.scan(p)
+        job=self.api('/api/convert',{'path':str(p),'sha256':s['sha256'],'target':'14.00','firmware':'14.00'})
+        self.assertEqual(job['target'],'14.42')
+        self.assertTrue(job['target_matches_console'])
+
+    def test_29_firmware_conversion_matrix(self):
+        for fw in FIRMWARES:
+            with self.subTest(firmware=fw):
+                p=self.make('matrix-'+fw+'.elf');p.chmod(0o751)
+                original=p.read_bytes()
+                scan=self.cli(fw,'--scan',p)
+                self.assertEqual(scan['status'],'convertible')
+                self.assertEqual(scan['target'],fw)
+                job=self.cli(fw,'--convert',p,'--expect',scan['sha256'])
+                self.assertEqual(job['target'],fw)
+                self.assertTrue(job['target_matches_console'])
+                self.assertEqual(Path(job['output']).name,'converted-fw'+fw.replace('.','')+'.elf')
+                output=Path(job['output']).read_bytes()
+                self.assertEqual(Path(job['backup']).read_bytes(),original)
+                self.assertEqual(p.read_bytes(),original)
+                expected=bytearray(original)
+                for i,(at,before,after) in enumerate(RULES[0]['edits']):
+                    struct.pack_into('<I',expected,4096+at,firmware_code(fw) if i==0 else after)
+                self.assertEqual(output,expected)
+                self.assertEqual(sum(a!=b for a,b in zip(output,original)),11)
+                after=self.cli(fw,'--scan',job['output'])
+                self.assertEqual(after['status'],'compatible')
+                self.assertEqual(after['runtime_target'],fw)
+                self.assertEqual(self.cli(fw,'--convert',p,'--expect',scan['sha256'])['id'],job['id'])
+                other='14.00' if fw!='14.00' else '14.42'
+                wrong=self.cli(other,'--scan',job['output'])
+                self.assertEqual(wrong['status'],'review')
+                self.assertEqual(wrong['runtime_target'],fw)
+                self.assertIn('another firmware',self.cli(other,'--replace',job['id'],ok=False))
+                self.cli(fw,'--replace',job['id'])
+                self.assertEqual(p.read_bytes(),output)
+                self.assertEqual(p.stat().st_mode&0o777,0o751)
+                self.cli(other,'--restore',job['id'])
+                self.assertEqual(p.read_bytes(),original)
+                self.assertEqual(p.stat().st_mode&0o777,0o751)
+                modern=self.make('native-'+fw+'.elf',fixture(rule=1))
+                self.assertEqual(self.cli(fw,'--scan',modern)['status'],'compatible')
+
+    def test_30_unknown_firmware_is_refused(self):
+        p=self.make('unknown-firmware.elf')
+        sha=hashlib.sha256(p.read_bytes()).hexdigest()
+        for fw in [None,'13.60','14.41','14.99','15.00']:
+            with self.subTest(firmware=fw):
+                s=self.cli(fw,'--scan',p)
+                self.assertEqual(s['status'],'unsupported_firmware')
+                self.assertIsNone(s['target'])
+                self.assertIn('not a supported',self.cli(fw,'--convert',p,'--expect',sha,ok=False))
+        for bad in ['14.420','14.4','14.4x','0x1442']:
+            self.cli(bad,'--scan',p,ok=False)
+        blob=fixture(patched=True);struct.pack_into('<I',blob,4096+0x1e1,firmware_code('14.41'))
+        self.assertEqual(self.scan(self.make('unverified-14.41.elf',blob))['status'],'unsupported')
+
+    def test_31_backup_identity_includes_firmware(self):
+        p=self.make('shared-source.elf');s=self.scan(p)
+        a=self.cli('14.00','--convert',p,'--expect',s['sha256'])
+        b=self.cli('14.42','--convert',p,'--expect',s['sha256'])
+        self.assertNotEqual(a['id'],b['id'])
+        self.assertNotEqual(a['output'],b['output'])
+        self.assertEqual(Path(a['backup']).read_bytes(),Path(b['backup']).read_bytes())
+        self.assertFalse(next(j for j in self.api('/api/jobs') if j['id']==a['id'])['target_matches_console'])
+        code,_,_=self.request('/api/replace',{'id':a['id']});self.assertEqual(code,409)
+
+    def test_32_version_010_backup_compatibility(self):
+        p=self.make('old-version-backup.elf');p.chmod(0o751)
+        original=p.read_bytes();output=fixture(patched=True)
+        sha=hashlib.sha256(original).hexdigest();outsha=hashlib.sha256(output).hexdigest()
+        job_id=hashlib.sha256((str(p)+'\n'+sha).encode()).hexdigest()
+        folder=self.storage/'jobs'/job_id;folder.mkdir()
+        (folder/'original.elf').write_bytes(original)
+        (folder/'converted-fw1442.elf').write_bytes(output)
+        record=struct.pack('<8sIIQ1024s65s65s128s6x',b'PC1442\0\0',1,0o751,len(original),str(p).encode(),sha.encode(),outsha.encode(),RULES[0]['name'].encode())
+        (folder/'record.bin').write_bytes(record)
+        job=next(j for j in self.api('/api/jobs') if j['id']==job_id)
+        self.assertEqual(job['target'],'14.42')
+        code,data,_=self.request('/download?'+urllib.parse.urlencode({'id':job_id,'file':'converted'}))
+        self.assertEqual(code,200);self.assertEqual(data,output)
+        self.api('/api/replace',{'id':job_id});self.assertEqual(p.read_bytes(),output)
+        self.assertIn('another firmware',self.cli('14.00','--replace',job_id,ok=False))
+        self.cli('14.00','--restore',job_id);self.assertEqual(p.read_bytes(),original)
+        self.assertEqual((folder/'record.bin').read_bytes(),record)
+
+    def test_33_metadata_target_is_bound_to_id(self):
+        p=self.make('target-metadata.elf');job=self.convert(p)
+        meta=Path(job['backup']).parent/'record.bin';record=bytearray(meta.read_bytes())
+        # The v2 target uses four bytes in the old record's trailing padding.
+        struct.pack_into('<I',record,1308,firmware_code('14.00'));meta.write_bytes(record)
+        code,_,_=self.request('/api/replace',{'id':job['id']});self.assertEqual(code,409)
+        self.assertEqual(p.read_bytes(),fixture())
+
+
+    def test_34_old_server_requires_restart(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(5)
+            port=listener.getsockname()[1];errors=[]
+            def old_server():
+                try:
+                    with listener.accept()[0] as client:
+                        client.settimeout(5);client.recv(4096)
+                        body=b'{"app":"payload-compat","version":"0.1.0"}'
+                        client.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
+                except OSError as e:errors.append(str(e))
+            worker=threading.Thread(target=old_server);worker.start()
+            r=subprocess.run([str(BIN),'--test-firmware','14.42','--data-root',str(self.storage),'--port',str(port)],capture_output=True,text=True,timeout=8)
+            worker.join(timeout=6)
+            self.assertFalse(worker.is_alive());self.assertFalse(errors)
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('Restart the console',r.stderr)
+            self.assertNotIn('Opened existing',r.stdout)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

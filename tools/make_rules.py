@@ -76,7 +76,8 @@ def fingerprint(path, name, editable):
             struct.pack_into('<I', after, at, value)
     return {'name': name, 'size': len(code), 'before': normalized.hex(),
             'after': after.hex(), 'refs': refs, 'edits': EDITS if editable else [],
-            'sha256': hashlib.sha256(normalized).hexdigest()}
+            'sha256': hashlib.sha256(normalized).hexdigest(),
+            'target_firmwares': ['14.00','14.10','14.20','14.22','14.23','14.40','14.42']}
 
 
 def main():
@@ -89,7 +90,7 @@ def main():
     legacy = fingerprint(a.legacy, 'SDK legacy 13.60 profile', True)
     other = fingerprint(a.verify_legacy, legacy['name'], True)
     assert legacy == other, 'The two independently linked SDK functions differ'
-    rules = [legacy, fingerprint(a.modern, 'SDK dfcd88c with native 14.42 support', False)]
+    rules = [legacy, fingerprint(a.modern, 'SDK dfcd88c with native supported 14.xx profiles', False)]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out/'rules.json').write_text(json.dumps(rules, indent=2)+'\n')

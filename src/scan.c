@@ -232,6 +232,8 @@ int scan_data(const unsigned char *p, size_t n, Scan *s) {
         }
     size_t matches = 0;
     int patched = 0;
+    const Target *target = target_current();
+    s->target_fw = target ? target->firmware : 0;
     for (size_t k = 0; k < im.count; k++) {
         Elf64_Phdr *seg = &im.ph[k];
         if (seg->p_type != PT_LOAD || !(seg->p_flags & PF_X))
@@ -246,12 +248,27 @@ int scan_data(const unsigned char *p, size_t n, Scan *s) {
                     continue;
                 int before =
                     rule->nedits && match(p + off, rule->before, rule, &im, seg->p_vaddr + rel);
-                int after = match(p + off, rule->after, rule, &im, seg->p_vaddr + rel);
+                int after;
+                uint32_t runtime_fw = 0;
+                if (rule->nedits) {
+                    unsigned char pattern[sizeof rule_0_after];
+                    if (rule->size != sizeof pattern)
+                        continue;
+                    memcpy(&runtime_fw, p + off + edits[0].at, 4);
+                    if (target_for(runtime_fw)) {
+                        memcpy(pattern, rule->after, sizeof pattern);
+                        memcpy(pattern + edits[0].at, &runtime_fw, 4);
+                        after = match(p + off, pattern, rule, &im, seg->p_vaddr + rel);
+                    } else
+                        after = 0;
+                } else
+                    after = match(p + off, rule->after, rule, &im, seg->p_vaddr + rel);
                 if (before || after) {
                     matches++;
                     s->offset = off;
                     s->rule_index = r;
                     s->rule = rule->name;
+                    s->runtime_fw = after ? runtime_fw : 0;
                     patched = after;
                 }
             }
@@ -269,14 +286,22 @@ int scan_data(const unsigned char *p, size_t n, Scan *s) {
         return 0;
     }
     if (matches == 1) {
-        if (patched) {
+        if (!target) {
+            s->status = "unsupported_firmware";
+            s->reason = "SDK startup recognised, but this console firmware is not an allowed "
+                        "conversion target. No conversion or replacement is available.";
+        } else if (patched && s->runtime_fw && s->runtime_fw != target->firmware) {
+            s->status = "review";
+            s->reason = "This converted copy targets a different firmware. Restore its original "
+                        "backup, then scan and convert the original on this console.";
+        } else if (patched) {
             s->status = "compatible";
-            s->reason = "Recognised 14.42 SDK runtime. Application-specific compatibility still "
-                        "depends on the payload.";
+            s->reason = "SDK startup recognised for this console firmware. Application-specific "
+                        "compatibility still depends on the payload.";
         } else {
             s->status = "convertible";
-            s->reason = "Verified SDK startup match. The fixed copy targets 14.42 and replaces the "
-                        "old 13.60 case.";
+            s->reason = "Verified SDK startup match. The copy will target this console's firmware "
+                        "automatically, replacing the old 13.60 case.";
             s->changed_bytes = 11;
         }
     }
@@ -291,6 +316,9 @@ int apply_rule(unsigned char *p, size_t n, const Scan *s) {
     if (strcmp(s->status, "convertible") || s->rule_index >= RULE_COUNT)
         return fail("This file cannot be converted");
     const Rule *r = &rules[s->rule_index];
+    const Target *target = target_current();
+    if (!target || s->target_fw != target->firmware)
+        return fail("No supported automatic firmware target");
     if (r->nedits != sizeof edits / sizeof edits[0] || s->offset > n || r->size > n - s->offset)
         return fail("Invalid conversion rule");
     for (size_t i = 0; i < r->nedits; i++) {
@@ -299,11 +327,14 @@ int apply_rule(unsigned char *p, size_t n, const Scan *s) {
         if (old != edits[i].before)
             return fail("Expected SDK bytes changed");
     }
-    for (size_t i = 0; i < r->nedits; i++)
-        memcpy(p + s->offset + edits[i].at, &edits[i].after, 4);
+    for (size_t i = 0; i < r->nedits; i++) {
+        uint32_t value = i ? edits[i].after : target->firmware;
+        memcpy(p + s->offset + edits[i].at, &value, 4);
+    }
     Scan after;
     scan_data(p, n, &after);
-    if (strcmp(after.status, "compatible") || after.offset != s->offset)
+    if (strcmp(after.status, "compatible") || after.offset != s->offset ||
+        after.runtime_fw != target->firmware)
         return fail("Converted runtime failed verification");
     return 0;
 }
@@ -316,6 +347,18 @@ void scan_json(Json *j, const char *path, const Scan *s) {
     json_string(j, s->reason);
     json_add(j, ",\"rule\":");
     json_string(j, s->rule);
+    json_add(j, ",\"target\":");
+    const Target *target = target_for(s->target_fw);
+    if (target)
+        json_string(j, target->name);
+    else
+        json_add(j, "null");
+    json_add(j, ",\"runtime_target\":");
+    const Target *runtime = target_for(s->runtime_fw);
+    if (runtime)
+        json_string(j, runtime->name);
+    else
+        json_add(j, "null");
     json_add(j,
              ",\"sha256\":\"%s\",\"size\":%zu,\"runtime_offset\":%zu,\"embedded\":%zu,\"changed_"
              "bytes\":%zu}",

@@ -233,7 +233,7 @@ static void download(int fd, const char *query) {
         return;
     }
     const char *name = !strcmp(file, "original")    ? "original.elf"
-                       : !strcmp(file, "converted") ? "converted-fw1442.elf"
+                       : !strcmp(file, "converted") ? target_for(r.target_fw)->filename
                                                     : NULL;
     if (!name || job_path(id, name, path)) {
         error_response(fd, 404, "File not found");
@@ -291,9 +291,10 @@ static void route(int fd, Request *r) {
         int rc = 0;
         if (!strcmp(r->target, "/api/status")) {
             json_add(&j,
-                     "{\"ok\":true,\"app\":\"payload-compat\",\"version\":\"%s\",\"target\":\"14."
-                     "42\",\"firmware\":",
+                     "{\"ok\":true,\"app\":\"payload-compat\",\"version\":\"%s\",",
                      VERSION);
+            target_status_json(&j);
+            json_add(&j, ",\"firmware\":");
             json_string(&j, platform_firmware());
             json_add(&j, ",\"storage\":");
             json_string(&j, data_root);
@@ -402,7 +403,9 @@ static int existing_server(unsigned short port) {
     }
     close(fd);
     data[n] = 0;
-    return strstr(data, "\"app\":\"payload-compat\"") != NULL;
+    if (!strstr(data, "\"app\":\"payload-compat\""))
+        return 0;
+    return strstr(data, "\"version\":\"" VERSION "\"") ? 1 : -1;
 }
 int web_run(unsigned short port, int open_browser) {
     unsigned char random[32];
@@ -426,11 +429,17 @@ int web_run(unsigned short port, int open_browser) {
     if (bind(listener, (struct sockaddr *)&sa, sizeof sa) || listen(listener, 8)) {
         int e = errno;
         close(listener);
-        if (e == EADDRINUSE && existing_server(port)) {
-            if (open_browser)
-                platform_browser(port);
-            puts("Opened existing Payload Compatibility server");
-            return 0;
+        if (e == EADDRINUSE) {
+            int existing = existing_server(port);
+            if (existing == 1) {
+                if (open_browser)
+                    platform_browser(port);
+                puts("Opened existing Payload Compatibility server");
+                return 0;
+            }
+            if (existing < 0)
+                return fail("A different Payload Compatibility version is still running. "
+                            "Restart the console, then launch this version.");
         }
         return fail("Cannot listen on port %u: %s", port, strerror(e));
     }

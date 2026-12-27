@@ -31,7 +31,16 @@ int main(int argc, char **argv) {
             if (strlen(argv[++i]) >= sizeof browse_root)
                 return 2;
             strcpy(browse_root, argv[i]);
-        } else if (i + 1 < argc && !strcmp(argv[i], "--scan"))
+        }
+#ifndef PLATFORM_PS5
+        else if (i + 1 < argc && !strcmp(argv[i], "--test-firmware")) {
+            if (platform_test_firmware(argv[++i])) {
+                fprintf(stderr, "%s\n", last_error);
+                return 2;
+            }
+        }
+#endif
+        else if (i + 1 < argc && !strcmp(argv[i], "--scan"))
             scan = argv[++i];
         else if (i + 1 < argc && !strcmp(argv[i], "--convert"))
             convert = argv[++i];

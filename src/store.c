@@ -10,6 +10,13 @@
 #include <unistd.h>
 
 static unsigned serial;
+/* Keep reading v0.1.0 backups without rewriting their metadata or identity. */
+typedef struct {
+    char magic[8];
+    uint32_t version, mode;
+    uint64_t size;
+    char source[PATH_CAP], sha[65], outsha[65], rule[128];
+} RecordV1;
 static int format_path(char out[PATH_CAP], const char *a, const char *b) {
     int n = snprintf(out, PATH_CAP, "%s/%s", a, b);
     return n < 0 || n >= PATH_CAP ? fail("Path is too long") : 0;
@@ -41,10 +48,22 @@ static int job_dir(const char *id, char out[PATH_CAP]) {
 }
 int job_path(const char *id, const char *file, char out[PATH_CAP]) {
     char dir[PATH_CAP];
-    if (strcmp(file, "original.elf") && strcmp(file, "converted-fw1442.elf") &&
+    if (strcmp(file, "original.elf") && !target_filename_valid(file) &&
         strcmp(file, "record.bin"))
         return fail("Invalid backup file");
     return job_dir(id, dir) || format_path(out, dir, file) ? -1 : 0;
+}
+int job_output_path(const char *id, const Record *r, char out[PATH_CAP]) {
+    const Target *target = target_for(r->target_fw);
+    return target ? job_path(id, target->filename, out) : fail("Invalid backup target");
+}
+static void record_id(const Record *r, char id[65]) {
+    Json key = {0};
+    json_add(&key, "%s\n%s", r->source, r->sha);
+    if (r->version == 2)
+        json_add(&key, "\n%s", target_for(r->target_fw)->name);
+    digest(key.p, key.n, id);
+    json_free(&key);
 }
 int store_init(void) {
     if (data_root[0] != '/' || strlen(data_root) > PATH_CAP - 160)
@@ -105,26 +124,39 @@ int store_record(const char *id, Record *r) {
     size_t n;
     if (read_blob(path, &p, &n))
         return -1;
-    if (n != sizeof *r) {
+    RecordV1 legacy;
+    memset(&legacy, 0, sizeof legacy);
+    if (n == sizeof legacy)
+        memcpy(&legacy, p, n);
+    if (n == sizeof legacy && !memcmp(legacy.magic, "PC1442\0", 8) && legacy.version == 1) {
+        memset(r, 0, sizeof *r);
+        memcpy(r, &legacy, offsetof(Record, target_fw));
+        r->target_fw = 0x14420000;
+    } else if (n == sizeof *r) {
+        memcpy(r, p, n);
+        if (memcmp(r->magic, "PC14XX\0", 8) || r->version != 2) {
+            free(p);
+            return fail("Invalid backup record");
+        }
+    } else {
         free(p);
         return fail("Invalid backup record");
     }
-    memcpy(r, p, n);
     free(p);
-    if (memcmp(r->magic, "PC1442\0", 8) || r->version != 1 ||
-        !memchr(r->source, 0, sizeof r->source) || !memchr(r->rule, 0, sizeof r->rule) ||
+    if (!target_for(r->target_fw) || !memchr(r->source, 0, sizeof r->source) ||
+        !memchr(r->rule, 0, sizeof r->rule) ||
         r->sha[64] || r->outsha[64] || !valid_id(r->sha) || !valid_id(r->outsha) ||
         r->size > MAX_PAYLOAD || r->mode > 0777)
         return fail("Invalid backup metadata");
-    /* IDs bind the original content and selected source path. */
-    Json key = {0};
-    json_add(&key, "%s\n%s", r->source, r->sha);
+    /* v2 IDs bind the original content, selected path, and target firmware. */
     char expected[65];
-    digest(key.p, key.n, expected);
-    json_free(&key);
+    record_id(r, expected);
     return strcmp(id, expected) ? fail("Backup identity does not match") : 0;
 }
 int store_convert(const char *path, const char *expected, char id[65]) {
+    const Target *target = target_current();
+    if (!target)
+        return fail("This console firmware is not a supported conversion target");
     char source[PATH_CAP];
     unsigned char *p = NULL;
     size_t n;
@@ -139,10 +171,16 @@ int store_convert(const char *path, const char *expected, char id[65]) {
         free(p);
         return fail("The selected runtime is not convertible");
     }
-    Json key = {0};
-    json_add(&key, "%s\n%s", source, s.sha);
-    digest(key.p, key.n, id);
-    json_free(&key);
+    Record r;
+    memset(&r, 0, sizeof r);
+    memcpy(r.magic, "PC14XX\0", 8);
+    r.version = 2;
+    r.target_fw = target->firmware;
+    r.size = n;
+    strcpy(r.source, source);
+    strcpy(r.sha, s.sha);
+    snprintf(r.rule, sizeof r.rule, "%s", s.rule);
+    record_id(&r, id);
     char final[PATH_CAP];
     if (job_dir(id, final)) {
         free(p);
@@ -156,7 +194,7 @@ int store_convert(const char *path, const char *expected, char id[65]) {
             return -1;
         char original[PATH_CAP], converted[PATH_CAP];
         if (job_path(id, "original.elf", original) ||
-            job_path(id, "converted-fw1442.elf", converted) || file_hash(original, existing.sha) ||
+            job_output_path(id, &existing, converted) || file_hash(original, existing.sha) ||
             file_hash(converted, existing.outsha))
             return -1;
         return 0;
@@ -177,22 +215,14 @@ int store_convert(const char *path, const char *expected, char id[65]) {
         return fail("Cannot create backup transaction: %s", strerror(errno));
     }
     format_path(backup, temp, "original.elf");
-    format_path(output, temp, "converted-fw1442.elf");
+    format_path(output, temp, target->filename);
     format_path(meta, temp, "record.bin");
     int result = -1;
-    Record r;
-    memset(&r, 0, sizeof r);
-    memcpy(r.magic, "PC1442\0", 8);
-    r.version = 1;
-    r.size = n;
     if (lstat(source, &st) || !S_ISREG(st.st_mode)) {
         fail("Source is no longer a regular file");
         goto done;
     }
     r.mode = (uint32_t)(st.st_mode & 0777);
-    strcpy(r.source, source);
-    strcpy(r.sha, s.sha);
-    snprintf(r.rule, sizeof r.rule, "%s", s.rule);
     if (write_new(backup, p, n, 0600) || file_hash(backup, s.sha))
         goto done;
     if (apply_rule(p, n, &s))
@@ -229,11 +259,15 @@ int store_action(const char *id, int restore) {
     Record r;
     if (store_record(id, &r))
         return -1;
+    const Target *target = target_current();
+    if (!restore && (!target || r.target_fw != target->firmware))
+        return fail("This copy targets another firmware. Restore the original and convert it "
+                    "on this console.");
     size_t rootlen = strlen(data_root);
     if (!strncmp(r.source, data_root, rootlen) && (r.source[rootlen] == '/' || !r.source[rootlen]))
         return fail("Files inside backup storage cannot be replaced");
     char original[PATH_CAP], converted[PATH_CAP];
-    if (job_path(id, "original.elf", original) || job_path(id, "converted-fw1442.elf", converted) ||
+    if (job_path(id, "original.elf", original) || job_output_path(id, &r, converted) ||
         file_hash(original, r.sha) || file_hash(converted, r.outsha))
         return -1;
     char source[PATH_CAP], current[65];
@@ -278,7 +312,7 @@ int store_job_json(Json *j, const char *id) {
     if (store_record(id, &r))
         return -1;
     char output[PATH_CAP], backup[PATH_CAP], current[65];
-    job_path(id, "converted-fw1442.elf", output);
+    job_output_path(id, &r, output);
     job_path(id, "original.elf", backup);
     const char *state = "missing";
     if (!current_hash(r.source, current))
@@ -296,7 +330,11 @@ int store_job_json(Json *j, const char *id) {
              "state\":\"%s\",\"rule\":",
              r.sha, r.outsha, (unsigned long long)r.size, state);
     json_string(j, r.rule);
-    return json_add(j, ",\"target\":\"14.42 only\",\"tested\":false}");
+    json_add(j, ",\"target\":");
+    json_string(j, target_for(r.target_fw)->name);
+    const Target *target = target_current();
+    return json_add(j, ",\"target_matches_console\":%s,\"tested\":false}",
+                    target && r.target_fw == target->firmware ? "true" : "false");
 }
 int store_jobs_json(Json *j) {
     char dir[PATH_CAP];
